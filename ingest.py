@@ -361,6 +361,100 @@ def build_knowledge_base(
     }
 
 
+def upsert_document_to_kb(
+    file_path: Path | str,
+    docs_dir: Path | str = DEFAULT_DOCS_DIR,
+    chroma_dir: Path | str = DEFAULT_CHROMA_DIR,
+    embedding_model_name: str = DEFAULT_EMBEDDING_MODEL,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+    batch_size: int = 64,
+) -> dict[str, Any]:
+    """
+    单文档增量更新（Upsert）本地 Chroma 向量知识库。
+
+    为什么需要增量更新？（面试常考：知识库动态更新的工程优化）
+    - 全量重建时间复杂度为 O(总文档切片数)，当文档增多时每次修改都全量重算开销极大。
+    - 本函数先按元数据 `where={"rel_path": rel_path}` 精准删除该文档对应的旧切片，
+      再仅对当前被修改/新增的单个文档重新切分并向量化写入，实现亚秒级增量生效。
+    """
+    import chromadb
+
+    start_time = time.perf_counter()
+    target_path = Path(file_path).resolve()
+    docs_path = Path(docs_dir).resolve()
+    chroma_path = Path(chroma_dir)
+    chroma_path.mkdir(parents=True, exist_ok=True)
+
+    if not target_path.exists() or not target_path.is_file():
+        raise FileNotFoundError(f"待增量更新的文档不存在: {target_path}")
+
+    scope = _infer_scope(target_path, docs_path)
+    rel_path = _format_rel_path(target_path, docs_path)
+
+    client = chromadb.PersistentClient(path=str(chroma_path))
+    collection = client.get_or_create_collection(
+        name=COLLECTION_NAME,
+        metadata={"hnsw:space": "cosine"},
+    )
+
+    # 1. 查询并删除该文档原有的旧切片，防止残留过期或重复切片
+    existing = collection.get(where={"rel_path": rel_path}, include=[])
+    old_ids = existing.get("ids") or []
+    if old_ids:
+        collection.delete(ids=old_ids)
+
+    # 2. 解析并切分最新文档内容
+    raw_text = load_file_content(target_path)
+    text_chunks = split_text(
+        raw_text,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+    )
+
+    new_chunks: list[DocumentChunk] = [
+        DocumentChunk(
+            chunk_id=f"{rel_path}::chunk_{idx}",
+            content=content,
+            file_name=target_path.name,
+            rel_path=rel_path,
+            scope=scope,
+            chunk_index=idx,
+        )
+        for idx, content in enumerate(text_chunks)
+    ]
+
+    # 3. 仅对当前文档的新切片进行向量编码并写入 Chroma
+    if new_chunks:
+        model = get_embedding_model(embedding_model_name)
+        embeddings = model.encode(
+            [c.content for c in new_chunks],
+            batch_size=32,
+            normalize_embeddings=True,
+            show_progress_bar=False,
+        ).tolist()
+
+        for offset in range(0, len(new_chunks), batch_size):
+            batch_chunks = new_chunks[offset : offset + batch_size]
+            batch_embeddings = embeddings[offset : offset + batch_size]
+            collection.add(
+                ids=[c.chunk_id for c in batch_chunks],
+                documents=[c.content for c in batch_chunks],
+                embeddings=batch_embeddings,
+                metadatas=[c.to_metadata() for c in batch_chunks],
+            )
+
+    elapsed = round(time.perf_counter() - start_time, 2)
+    return {
+        "file_name": target_path.name,
+        "rel_path": rel_path,
+        "scope": scope,
+        "removed_chunks": len(old_ids),
+        "added_chunks": len(new_chunks),
+        "elapsed_seconds": elapsed,
+    }
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="解析 docs/ 下的文档并构建本地 Chroma 向量知识库"
