@@ -12,6 +12,7 @@
 - **双模式可切换检索**：支持 **纯向量检索** 与 **向量 + BM25 混合检索（RRF 倒数排名融合）**，兼顾语义泛化与 408 专有名词（如 `TLB`、`PV`、`01/10` 溢出）精确召回。
 - **严格隐私隔离设计**：`docs/public/` 与 `docs/private/` 目录物理分离 + 元数据 `scope` 过滤 + `.gitignore` 严格拦截私密数据与向量库上传。
 - **双重防幻觉机制**：检索低分兜底 + 严格 System Prompt（强制忠于原文、自然标注来源、无依据时明确回复“知识库中未提及”）。
+- **进阶 Agent 读写能力（Human-in-the-loop）**：基于 OpenAI Function Calling 接入只读查目录/读原文工具与写操作提案工具；对话指挥增改笔记时，先弹出 **Unified Diff 对比与人工确认按钮**，确认后安全落盘并执行 **Chroma 单文档增量更新（Upsert）+ BM25 热刷新**。
 - **多模型无缝切换**：基于 OpenAI 兼容协议，仅需修改 `.env` 即可切换 **DeepSeek / 通义千问 Qwen / 本地 Ollama**。
 - **可复现对比实验**：内置 `evaluate.py`，一键输出 5 道 408 专有名词的纯向量 vs 混合检索 Markdown 对比表格（Hit@1 / Hit@3 / MRR@3 / 关键词覆盖率）。
 
@@ -30,17 +31,22 @@ flowchart TD
         E1 --> DB[("本地 Chroma 持久化向量库 (chroma_db/)")]
     end
 
-    subgraph Online["在线检索与生成流程 (rag_engine.py + app.py)"]
-        Q["用户提问 + 检索配置 (mode / scope / Top-K)"] --> R1["向量检索 (BGE Query 指令前缀 + 余弦相似度)"]
+    subgraph Online["在线检索、生成与 Agent 闭环 (rag_engine.py + note_agent.py + app.py)"]
+        Q["用户消息 + 配置 (Agent/只读 | mode | scope)"] --> R1["向量检索 (BGE Query 指令前缀 + 余弦相似度)"]
         Q --> R2["BM25 稀疏检索 (jieba 中文分词 + 术语提取)"]
         DB --> R1
         DB --> R2
         R1 --> F["检索模式路由 / RRF 倒数排名融合"]
         R2 --> F
         F --> T["Top-3 相关片段 + 分数与元数据"]
-        T --> P["防幻觉 Prompt 拼装 (严格忠于原文 + 拒答规则)"]
+        T --> P["防幻觉 Prompt + Function Calling 工具声明"]
         P --> LLM["OpenAI 兼容大模型 (DeepSeek / Qwen / Ollama)"]
-        LLM --> UI["Streamlit 对话界面 + 可折叠引用来源原文"]
+        LLM -->|"纯问答"| UI["Streamlit 对话界面 + 可折叠引用来源原文"]
+        LLM -->|"只读工具 (list / read)"| RT["自动查询目录或读取原文 (ReAct Loop)"]
+        RT --> LLM
+        LLM -->|"写操作提案 (propose_note_change)"| HITL["弹出 Diff 预览 + 人工确认 (Human-in-the-loop)"]
+        HITL -->|"点击确认写入"| UPS["落盘 + 单文档增量更新索引 (upsert_document_to_kb)"]
+        UPS --> DB
     end
 ```
 
@@ -61,9 +67,10 @@ rag_assistant/
 ├── .env.example                                  # 环境变量配置模板（含 DeepSeek / Qwen / Ollama 示例）
 ├── .gitignore                                    # 严格隐私与缓存忽略规则
 ├── requirements.txt                              # Python 依赖清单
-├── ingest.py                                     # 文档解析、文本切分、向量化与 Chroma 建库脚本
+├── ingest.py                                     # 文档解析、文本切分、全量建库与单文档增量更新 (Upsert)
 ├── rag_engine.py                                 # 核心引擎：纯向量 / 混合检索（RRF）+ 防幻觉生成
-├── app.py                                        # Streamlit Web 交互界面
+├── note_agent.py                                 # 进阶 Agent：Function Calling 笔记增改提案与人工确认落盘
+├── app.py                                        # Streamlit Web 交互界面（含 Diff 预览与人工确认卡片）
 ├── evaluate.py                                   # 408 专有名词检索对比实验脚本
 └── README.md                                     # 项目说明文档
 ```
@@ -191,3 +198,4 @@ python evaluate.py --auto-ingest --save eval_report.md
 | **向量检索** | `BAAI/bge-small-zh-v1.5` + Query 指令前缀 + L2 归一化 + 余弦距离 | 轻量高效、中文表现优秀；归一化后内积等价余弦相似度，便于设置阈值 |
 | **混合检索** | Dense 向量 + `jieba` 分词 BM25 + **RRF 倒数排名融合** | 解决纯向量对专有名词/缩写/符号敏感度不足的问题；RRF 避免两路得分量纲不一致 |
 | **防幻觉控制** | 检索低分兜底 + 严格 System Prompt + `temperature=0.1` | 强制忠于参考片段、附带来源溯源，知识库未覆盖时直接拒答“知识库中未提及” |
+| **Agent 读写闭环** | Function Calling + **Human-in-the-loop Diff 确认** + **单文档增量 Upsert** | 避免大模型幻觉直接破坏本地笔记；确认后仅重算修改文档的切片，亚秒级热生效 |
