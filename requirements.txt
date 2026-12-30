@@ -1,0 +1,27 @@
+# =========================================================
+# RAG 个人知识库问答系统 - Python 依赖清单
+# Python 版本建议：Python 3.10 ~ 3.12（生态兼容性最佳）
+# 说明：若使用 Python 3.13，请确保 pip 已升级至最新版以获取预编译 wheel
+# =========================================================
+
+# 向量数据库（本地持久化存储）
+chromadb>=0.5.20,<2.0.0
+
+# 本地中文 Embedding 模型加载（BAAI/bge-small-zh-v1.5）
+sentence-transformers>=3.0.0
+
+# 稀疏检索（BM25）与中文分词
+rank-bm25>=0.2.2
+jieba>=0.42.1
+
+# PDF 文档解析
+pypdf>=4.3.0
+
+# OpenAI 兼容大模型客户端（支持 DeepSeek / Qwen / Ollama）
+openai>=1.40.0
+
+# 环境变量管理
+python-dotenv>=1.0.1
+
+# Web 交互界面
+streamlit>=1.38.0
